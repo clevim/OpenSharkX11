@@ -1,11 +1,11 @@
 use rusb::{DeviceHandle, GlobalContext};
 use std::{
-    sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex},
+    sync::{atomic::{AtomicBool, AtomicI32, Ordering}, Arc, Mutex},
     time::Duration,
 };
 use tauri::{AppHandle, Emitter};
 use tokio::sync::oneshot;
-use tracing::{debug, warn};
+use tracing::{debug, trace, warn};
 
 use crate::protocols::{
     ConnectionMode,
@@ -33,6 +33,8 @@ pub struct AttackShark {
     /// relocka o mutex no mesmo instante em que solta e std::sync::Mutex não é
     /// justa, então sem esse backoff o control_out espera minutos.
     io_wanted: Arc<AtomicBool>,
+    /// Último nível visto pela thread de polling (-1 = nenhum).
+    battery: Arc<AtomicI32>,
 }
 
 impl AttackShark {
@@ -76,6 +78,7 @@ impl AttackShark {
 
         let handle = Arc::new(Mutex::new(handle));
         let io_wanted = Arc::new(AtomicBool::new(false));
+        let battery = Arc::new(AtomicI32::new(-1));
         let (tx, rx) = oneshot::channel::<()>();
 
         // Spawn interrupt polling thread
@@ -84,6 +87,7 @@ impl AttackShark {
             let poll_wanted = Arc::clone(&io_wanted);
             let app_handle  = app.clone();
             let mode = preferred;
+            let poll_battery = Arc::clone(&battery);
             std::thread::spawn(move || {
                 let mut buf = [0u8; 64];
                 let mut last_battery: i32 = -1;
@@ -102,17 +106,22 @@ impl AttackShark {
                             Ok(g) => g,
                             Err(_) => break,
                         };
+                        // close() pode ter pedido parada enquanto esperávamos o lock
+                        if rx.try_recv().is_ok() { break; }
                         guard.read_interrupt(INTERRUPT_EP, &mut buf, Duration::from_millis(200))
                     };
 
                     match result {
                         Ok(n) if n >= 4 => {
                             let data = &buf[..n];
-                            // Battery: [03 55 40 01 <level>]
-                            if data[0] == 0x03 && data[1] == 0x55 && data[2] == 0x40 && data[3] == 0x01 {
+                            // Battery: [03 55 40 <state> <level>]; state 1 = na bateria,
+                            // 2 = carregando, 3 = cheia no cabo (observado no hardware).
+                            if data[0] == 0x03 && data[1] == 0x55 && data[2] == 0x40 && (1..=3).contains(&data[3]) {
                                 if n >= 5 {
                                     let bat = data[4] as i32;
+                                    poll_battery.store(bat, Ordering::Release);
                                     if bat != last_battery {
+                                        debug!("[usb] battery {bat}% (state {})", data[3]);
                                         last_battery = bat;
                                         let _ = app_handle.emit("mouse:battery", bat);
                                     }
@@ -127,23 +136,24 @@ impl AttackShark {
                                 }
                                 continue;
                             }
-                            debug!("[usb] unknown interrupt: {:02x?}", data);
+                            // ACK de escrita: [03 55 50 <status> <report>], status 0 = aceito
+                            if data[0] == 0x03 && data[1] == 0x55 && data[2] == 0x50 && data[3] != 0 {
+                                warn!("[usb] mouse rejected report {:#04x}", data.get(4).copied().unwrap_or(0));
+                                continue;
+                            }
+                            trace!("[usb] unknown interrupt: {:02x?}", data);
                         }
                         Ok(_) => {}
                         Err(rusb::Error::Timeout) => {}
                         Err(e) => {
                             warn!("[usb] interrupt read error: {e}");
-                            if !matches!(e, rusb::Error::NoDevice) {
-                                // Emit disconnected for unexpected errors
-                                let _ = app_handle.emit("mouse:disconnected", ());
-                            }
+                            // NoDevice = cabo/dongle removido: a UI precisa saber também.
+                            let _ = app_handle.emit("mouse:disconnected", ());
+                            crate::tray::update_tray(&app_handle, false, -1, mode);
                             break;
                         }
                     }
 
-                    if mode == ConnMode::Wired {
-                        // Wired mode: no battery available, just keep polling for DPI stage
-                    }
                 }
             });
         }
@@ -153,6 +163,7 @@ impl AttackShark {
             conn_mode: preferred,
             poll_stop: Some(tx),
             io_wanted,
+            battery,
         })
     }
 
@@ -169,6 +180,10 @@ impl AttackShark {
     }
 
     fn control_out(&self, bm: u8, br: u8, wv: u16, wi: u16, data: &[u8]) -> Result<(), String> {
+        tokio::task::block_in_place(|| self.control_out_blocking(bm, br, wv, wi, data))
+    }
+
+    fn control_out_blocking(&self, bm: u8, br: u8, wv: u16, wi: u16, data: &[u8]) -> Result<(), String> {
         self.io_wanted.store(true, Ordering::Release);
         let locked = self.handle.lock();
         self.io_wanted.store(false, Ordering::Release);
@@ -181,35 +196,23 @@ impl AttackShark {
         Ok(())
     }
 
-    /// Poll battery once with a timeout. Returns -1 if wired (no battery) or on timeout.
+    /// Last battery level reported by the polling thread; waits up to 2s for the
+    /// first report. Returns -1 if wired (no battery) or on timeout.
     pub fn get_battery(&self) -> i32 {
         if self.conn_mode == ConnMode::Wired { return -1; }
-
-        // The interrupt polling thread emits via AppHandle; here we do a direct read
-        let guard = match self.handle.lock() {
-            Ok(g) => g,
-            Err(_) => return -1,
-        };
-        let mut buf = [0u8; 64];
         let deadline = std::time::Instant::now() + Duration::from_millis(2000);
-        loop {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() { break; }
-            match guard.read_interrupt(INTERRUPT_EP, &mut buf, remaining.min(Duration::from_millis(200))) {
-                Ok(n) if n >= 5 && buf[0] == 0x03 && buf[1] == 0x55 && buf[2] == 0x40 && buf[3] == 0x01 => {
-                    return buf[4] as i32;
-                }
-                Ok(_) | Err(rusb::Error::Timeout) => continue,
-                Err(_) => break,
-            }
-        }
-        -1
+        tokio::task::block_in_place(|| loop {
+            let bat = self.battery.load(Ordering::Acquire);
+            if bat >= 0 || std::time::Instant::now() >= deadline { return bat; }
+            std::thread::sleep(Duration::from_millis(20));
+        })
     }
 
     pub fn close(&mut self) {
         if let Some(tx) = self.poll_stop.take() { let _ = tx.send(()); }
         if let Ok(guard) = self.handle.lock() {
             let _ = guard.release_interface(IFACE);
+            let _ = guard.attach_kernel_driver(IFACE); // devolve a interface ao kernel
         }
     }
 
@@ -237,9 +240,8 @@ impl AttackShark {
         self.control_out(bm, br, wv, wi, &build_macros(cfg))
     }
 
-    pub fn set_custom_macro(&self, cfg: &CustomMacroConfig) -> Result<(), String> {
-        let mode = self.protocol_mode();
-        let [pkt1, pkt2, pkt3, pkt4] = build_custom_macro(cfg, mode);
+    pub fn set_custom_macro(&self, cfg: &CustomMacroConfig, base: &MacrosConfig) -> Result<(), String> {
+        let [pkt1, pkt2, pkt3, pkt4] = build_custom_macro(cfg, base);
         let (bm, br, _, wi) = CUSTOM_MACRO_CONTROL_PARAMS;
         // Packet 1 uses macros wValue (0x0308), packets 2-4 use custom macro wValue (0x0309)
         self.control_out(bm, br, 0x0308, wi, &pkt1)?;

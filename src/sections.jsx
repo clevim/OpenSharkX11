@@ -295,7 +295,7 @@ function KeyCapture({binding,onSet,t}){
       if(e.ctrlKey)mods.push('Ctrl'); if(e.altKey)mods.push('Alt'); if(e.shiftKey)mods.push('Shift'); if(e.metaKey)mods.push('Super')
       const k=e.key
       const isMod=['Control','Alt','Shift','Meta','OS'].includes(k)
-      const keyName=isMod?'':(k===' '?'Space':k.length===1?k.toUpperCase():k)
+      const keyName=isMod?'':e.code.startsWith('Digit')?e.code.slice(5):(k===' '?'Space':k.length===1?k.toUpperCase():k)
       setLive({mods,key:keyName})
       if(!isMod){ onSet({mods,key:keyName}); setCap(false); setTimeout(()=>setLive(null),300) }
     }
@@ -581,9 +581,9 @@ export function SettingsSection({ctx}){
               {id:'purple',c:'#a855f7',name:{pt:'Roxo',en:'Purple',zh:'紫色'}},
               {id:'blue',c:'#3b82f6',name:{pt:'Azul',en:'Blue',zh:'蓝色'}},
             ].map(a=>(
-              <button key={a.id} className={'accent'+(accent===a.id?' on':'')} onClick={()=>setAccent(a.id)} title={a.name[lang]}>
+              <button key={a.id} className={'accent'+(accent===a.id?' on':'')} onClick={()=>setAccent(a.id)} title={a.name[lang]||a.name.en}>
                 <span className="accent-sw" style={{background:a.c,boxShadow:'0 0 10px '+a.c}}></span>
-                <span className="accent-nm">{a.name[lang]}</span>
+                <span className="accent-nm">{a.name[lang]||a.name.en}</span>
               </button>
             ))}
           </div>

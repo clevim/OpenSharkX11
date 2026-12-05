@@ -78,15 +78,11 @@ pub fn build_user_prefs(cfg: &UserPrefsConfig, mode: ConnectionMode) -> Vec<u8> 
     let kr = cfg.key_response.clamp(4, 50);
     buf[10] = (kr - 4) / 2 + 0x02;
 
-    // byte[11]: count of RGB channels >= 0x64, with +1 if BreathingDpi
-    let count = [cfg.rgb.r, cfg.rgb.g, cfg.rgb.b]
-        .iter()
-        .filter(|&&v| v >= 0x64)
-        .count() as u8;
-    buf[11] = if cfg.light_mode == LightMode::BreathingDpi { count + 1 } else { count };
-
-    // byte[12]: checksum = sum of bytes 3..=10 & 0xFF
-    buf[12] = buf[3..=10].iter().map(|&b| b as u16).sum::<u16>() as u8;
+    // bytes[11..=12]: checksum de 16 bits (big-endian) dos bytes 3..=10.
+    // Verificado no hardware: com outro valor no byte 11 o firmware rejeita
+    // (ACK `03 55 50 01 05`) e a iluminação não muda.
+    let sum: u16 = buf[3..=10].iter().map(|&b| b as u16).sum();
+    buf[11..=12].copy_from_slice(&sum.to_be_bytes());
 
     match mode {
         ConnectionMode::Wired    => buf[..13].to_vec(),
@@ -95,3 +91,19 @@ pub fn build_user_prefs(cfg: &UserPrefsConfig, mode: ConnectionMode) -> Vec<u8> 
 }
 
 pub const USER_PREFS_CONTROL_PARAMS: (u8, u8, u16, u16) = (0x21, 0x09, 0x0305, 2);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checksum_is_16_bit() {
+        // pacote aceito pelo mouse: ciano escuro fixo
+        let cfg = UserPrefsConfig { light_mode: LightMode::Static, rgb: RgbColor { r: 0, g: 99, b: 99 },
+                                    key_response: 4, ..Default::default() };
+        let p = build_user_prefs(&cfg, ConnectionMode::Wireless);
+        let sum: u16 = p[3..=10].iter().map(|&b| b as u16).sum();
+        assert_eq!(p[11..=12], sum.to_be_bytes());
+        assert_eq!(p[11], 1);
+    }
+}

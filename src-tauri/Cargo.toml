@@ -1,6 +1,6 @@
 [package]
 name = "opensharkx11"
-version = "2.0.1"
+version = "2.1.0"
 edition = "2021"
 
 [lib]
@@ -17,6 +17,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri        = { version = "2", features = ["tray-icon", "image-png", "image-ico"] }
+tauri-plugin-single-instance = "~2.4"
 rusb         = "0.9"
 zbus         = { version = "4", default-features = false, features = ["tokio"] }
 tokio        = { version = "1", features = ["full"] }

@@ -82,6 +82,16 @@ const KEY_TO_HID = (() => {
   return Object.assign(byCode, m)
 })()
 
+// e.key de pontuação → HID (o mapa acima usa nomes de e.code)
+Object.assign(KEY_TO_HID, {'-':0x2d,'=':0x2e,'[':0x2f,']':0x30,'\\':0x31,';':0x33,"'":0x34,'`':0x35,
+  ',':0x36,'.':0x37,'/':0x38,Insert:0x49})
+// inverso (HID → nome exibido), para não perder atalhos ao ler config/perfil
+const HID_TO_KEY = {}
+for(const [k,v] of Object.entries(KEY_TO_HID)) if(!(v in HID_TO_KEY) && !/^(Key|Digit)/.test(k)) HID_TO_KEY[v]=k
+
+// comandos Tauri rejeitam com string, não Error
+const errMsg = (e)=> e?.message ?? String(e)
+
 // mapeamento de chaves React ↔ main process (nomes dos botões diferem)
 const RX_TO_MAIN = {wheel:'middle', fwd:'forward', back:'backward', sup:'scrollUp', sdn:'scrollDown'}
 const MAIN_TO_RX  = Object.fromEntries(Object.entries(RX_TO_MAIN).map(([k,v])=>[v,k]))
@@ -119,7 +129,9 @@ function mainCfgToReact(cfg) {
       ? Object.fromEntries(Object.entries(cfg.buttons).map(([k,b])=>{
           const rxKey = MAIN_TO_RX[k] || k  // converte chave do main process para chave React
           if(b.type==='template') return [rxKey,{type:'native',action:TPL_TO_ACTION[b.template]||b.template}]
-          if(b.type==='keyboard') return [rxKey,{type:'shortcut',mods:[],key:''}]
+          if(b.type==='keyboard') return [rxKey,{type:'shortcut',
+            mods:Object.keys(MOD_BITS).filter(m=>(b.modifiers||0)&MOD_BITS[m]),
+            key:HID_TO_KEY[b.keyCode]||''}]
           return [rxKey,{type:'native',action:'Clique Esquerdo'}]
         }))
       : Object.fromEntries(BUTTONS.map(b=>[b.id,{type:'native',action:b.def}])),
@@ -161,6 +173,7 @@ export default function App(){
   const [connected, setConnected]   = useState(false)
   const [connMode, setConnMode]     = useState(null)
   const [connecting, setConnecting] = useState(false)
+  const [lost, setLost] = useState(false) // queda inesperada, aguardando reconexão
   const [toastMsg, setToastMsg]     = useState(null)
   const appliedRef = useRef(null)
   const autoApplyTimerRef = useRef(null)
@@ -227,41 +240,45 @@ export default function App(){
         const rx=mainCfgToReact(newCfg)
         if(rx) appliedRef.current=rx
       }catch(e){
-        addLog({t:ts(),tag:'CFG',cls:'err',m:'Auto-apply failed: '+e.message})
-        showToast('Error: '+e.message, true)
+        addLog({t:ts(),tag:'CFG',cls:'err',m:'Auto-apply failed: '+errMsg(e)})
+        showToast('Error: '+errMsg(e), true)
       }
     },300)
   // eslint-disable-next-line react-hooks/exhaustive-deps
   },[state.dpi,state.activeStage,state.angleSnap,state.ripple,connected])
 
   // ── connect helper (chamado no boot e pelo botão "buscar mouse") ─────────────
-  const reconnect = useCallback(async (mode)=>{
+  const reconnect = useCallback(async (mode, quiet=false)=>{
     if(!api||connecting) return
     setConnecting(true)
     const tag = mode==='bluetooth' ? 'BLE' : 'USB'
-    addLog({t:ts(),tag,cls:'info',m:'Searching for mouse...'})
+    if(!quiet) addLog({t:ts(),tag,cls:'info',m:'Searching for mouse...'})
     try {
       const res = await api.connect(mode)
       if(res.ok){
-        setConnected(true); setConnMode(res.mode)
-        const connVal = res.mode==='wireless'?'2.4ghz':res.mode==='bluetooth'?'bluetooth':'usb'
-        set({conn:connVal})
-        addLog({t:ts(),tag,cls:'ok',m:`Connected via ${res.mode}`})
+        // config antes de marcar conectado: senão o auto-apply roda com o estado
+        // antigo/padrão e grava por cima do salvo
         const cfg = await api.getConfig()
         const rx = mainCfgToReact(cfg)
         if(rx){ setState(s=>({...s,...rx})); appliedRef.current=rx }
+        setConnected(true); setConnMode(res.mode); setLost(false)
+        const connVal = res.mode==='wireless'?'2.4ghz':res.mode==='bluetooth'?'bluetooth':'usb'
+        set({conn:connVal})
+        addLog({t:ts(),tag,cls:'ok',m:`Connected via ${res.mode}`})
         const batt = await api.battery()
         if(batt!==null&&batt>=0) set({batt})
         const names = await api.profilesList()
         if(names) setState(s=>({...s, profiles: names.map(n=>({name:n,meta:''}))}))
 
-      } else {
+      } else if(!quiet) {
         addLog({t:ts(),tag:'USB',cls:'warn',m:res.error||'Mouse not found'})
         showToast(res.error||'Mouse not found', true)
       }
     } catch(e){
-      addLog({t:ts(),tag:'USB',cls:'err',m:e.message})
-      showToast(e.message, true)
+      if(!quiet){
+        addLog({t:ts(),tag:'USB',cls:'err',m:errMsg(e)})
+        showToast(errMsg(e), true)
+      }
     } finally {
       setConnecting(false)
     }
@@ -286,7 +303,7 @@ export default function App(){
         addLog({t:ts(),tag:'DPI',cls:'info',m:`Stage ${stage+1} active`})
       }),
       api.onDisconnected(()=>{
-        setConnected(false); setConnMode(null)
+        setConnected(false); setConnMode(null); setLost(true)
         set({conn:'disconnected',batt:0})
         appliedRef.current=null
         addLog({t:ts(),tag:'USB',cls:'err',m:'Mouse disconnected'})
@@ -299,6 +316,13 @@ export default function App(){
     return ()=>{ cleanups.forEach(fn=>fn?.()) }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   },[])
+
+  // reconexão automática só depois de uma queda, enquanto o toggle estiver ligado
+  useEffect(()=>{
+    if(!lost||connected||!state.autoReconnect) return
+    const timer=setInterval(()=>reconnectRef.current?.(undefined,true), 3000)
+    return ()=>clearInterval(timer)
+  },[lost,connected,state.autoReconnect])
 
   const usbConn    = state.conn==='usb'
   const usbCharged = usbConn && state.batt >= 95
@@ -327,8 +351,8 @@ export default function App(){
       else if(tag==='buttons'){ showToast('Remap applied ✓'); addLog({t:ts(),tag:'BTN',cls:'ok',m:'Buttons sent to mouse'}) }
       else { showToast('Performance applied ✓'); addLog({t:ts(),tag:'PERF',cls:'ok',m:`Polling ${state.polling}Hz · Debounce ${state.debounce}ms`}) }
     } catch(e){
-      showToast('Error: '+e.message, true)
-      addLog({t:ts(),tag:'CFG',cls:'err',m:e.message})
+      showToast('Error: '+errMsg(e), true)
+      addLog({t:ts(),tag:'CFG',cls:'err',m:errMsg(e)})
     }
   }
   const applyLighting = ()=>applyConfig('lighting')
@@ -351,7 +375,7 @@ export default function App(){
       await refreshProfiles()
       showToast('Profile "'+name.trim()+'" saved ✓')
       addLog({t:ts(),tag:'PRF',cls:'ok',m:'Profile saved: '+name.trim()})
-    }catch(e){ showToast('Error: '+e.message, true) }
+    }catch(e){ showToast('Error: '+errMsg(e), true) }
   }
 
   const profileLoad = async (name)=>{
@@ -361,9 +385,11 @@ export default function App(){
       if(!cfg){ showToast('Profile not found', true); return }
       const rx = mainCfgToReact(cfg)
       if(rx){ setState(s=>({...s,...rx})); appliedRef.current=rx }
+      // envia o perfil cru (já no formato do backend) direto ao mouse
+      if(connected) await api.applyConfig(cfg)
       showToast('Profile "'+name+'" loaded ✓')
       addLog({t:ts(),tag:'PRF',cls:'ok',m:'Profile loaded: '+name})
-    }catch(e){ showToast('Error: '+e.message, true) }
+    }catch(e){ showToast('Error: '+errMsg(e), true) }
   }
 
   const profileDelete = async (name)=>{
@@ -373,7 +399,7 @@ export default function App(){
       await refreshProfiles()
       showToast('Profile "'+name+'" deleted')
       addLog({t:ts(),tag:'PRF',cls:'warn',m:'Profile deleted: '+name})
-    }catch(e){ showToast('Error: '+e.message, true) }
+    }catch(e){ showToast('Error: '+errMsg(e), true) }
   }
 
   const ctx = {state, set, mouseProps, t, lang, tAct:(s)=>_tAct(s,lang),

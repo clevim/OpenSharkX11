@@ -1,4 +1,4 @@
-use super::ConnectionMode;
+use super::macros::MacrosConfig;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,8 +64,10 @@ fn compute_delay(delay_ms: u32) -> (u8, Option<u8>) {
 
 /// Builds the macros packet that assigns this button to the custom macro action.
 /// Mirrors the MacrosBuilder portion of CustomMacroBuilder.build() in TS.
-fn build_assign_packet(target_btn: u8, mode: ConnectionMode) -> Vec<u8> {
-    use super::macros::{build_macros, MacroEntry, MacrosConfig};
+/// `base` são os remaps atuais: só o botão alvo muda.
+fn build_assign_packet(target_btn: u8, base: &MacrosConfig) -> Vec<u8> {
+    use super::macros::{build_macros, MacroEntry};
+    let target_btn = target_btn.min(4); // só 0-4 aceitam macro própria
 
     let template_name = match target_btn {
         0 => "custom-macro-left-button",
@@ -75,20 +77,18 @@ fn build_assign_packet(target_btn: u8, mode: ConnectionMode) -> Vec<u8> {
         _ => "custom-macro-extra-button_5",
     };
 
-    let mut cfg = MacrosConfig::default();
+    let mut cfg = base.clone();
     cfg.buttons[target_btn as usize] = MacroEntry::from_template(template_name);
-    // Note: build_macros ignores ConnectionMode (identical for both); keep signature consistent
-    let _ = mode;
     build_macros(&cfg)
 }
 
 /// Returns [macros_packet, second_packet, third_packet, fourth_packet]
 /// matching CustomMacroBuilder.build() in TypeScript.
-pub fn build_custom_macro(cfg: &CustomMacroConfig, mode: ConnectionMode) -> [Vec<u8>; 4] {
+pub fn build_custom_macro(cfg: &CustomMacroConfig, base: &MacrosConfig) -> [Vec<u8>; 4] {
     let btn_byte = button_to_custom_byte(cfg.target_button);
 
     // Packet 1: macros assignment
-    let pkt1 = build_assign_packet(cfg.target_button, mode);
+    let pkt1 = build_assign_packet(cfg.target_button, base);
 
     // Packet 2: events header + first 17 events (34 bytes starting at offset 30)
     let mut pkt2 = vec![0u8; 64];

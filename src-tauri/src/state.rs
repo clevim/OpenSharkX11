@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 use serde::{Deserialize, Serialize};
@@ -19,7 +19,7 @@ use crate::driver::{ConnMode, DriverVariant};
 // ── AppState ──────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct DpiState {
     pub values:        [u32; 6],
     pub active_stage:  u8,
@@ -39,7 +39,7 @@ impl Default for DpiState {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct LightingState {
     pub mode:        u8,  // LightMode as u8
     pub stage_colors: [RgbColor; 6],
@@ -66,7 +66,7 @@ impl Default for LightingState {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct PerformanceState {
     pub key_response: u8,
 }
@@ -76,7 +76,7 @@ impl Default for PerformanceState {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct PowerState {
     pub sleep_time:      f32,
     pub deep_sleep_time: u32,
@@ -118,7 +118,7 @@ impl ButtonBinding {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct CustomMacroState {
     pub enabled:       bool,
     pub target_button: u8,
@@ -140,7 +140,7 @@ impl Default for CustomMacroState {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct AppState {
     pub dpi:          DpiState,
     pub polling_rate: u32,
@@ -181,14 +181,28 @@ fn config_dir() -> PathBuf {
     home.join(".config").join("opensharkx11")
 }
 
+/// Um arquivo ilegível é copiado para .bak antes que o próximo save o sobrescreva.
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    let data = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&data)
+        .map_err(|e| {
+            warn!("Invalid {}: {e} (backup in .bak)", path.display());
+            let _ = fs::copy(path, path.with_extension("json.bak"));
+        })
+        .ok()
+}
+
+fn write_atomic(path: &Path, data: &str) -> std::io::Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, data)?;
+    fs::rename(&tmp, path)
+}
+
 pub fn load_state() -> (AppState, PathBuf) {
     let dir = config_dir();
     let _ = fs::create_dir_all(&dir);
     let path = dir.join("state.json");
-    let state = (|| -> Option<AppState> {
-        let data = fs::read_to_string(&path).ok()?;
-        serde_json::from_str(&data).ok()
-    })()
+    let state = read_json::<AppState>(&path)
     .map(|mut s| {
         // Migration: ensure all button keys exist
         let defaults = AppState::default();
@@ -205,25 +219,20 @@ pub fn load_state() -> (AppState, PathBuf) {
 
 pub fn save_state(path: &PathBuf, state: &AppState) {
     match serde_json::to_string_pretty(state) {
-        Ok(json) => { let _ = fs::write(path, json); }
+        Ok(json) => { if let Err(e) = write_atomic(path, &json) { warn!("Failed to write state: {e}"); } }
         Err(e)   => warn!("Failed to serialize state: {e}"),
     }
 }
 
 pub fn load_profiles(dir: &PathBuf) -> (HashMap<String, AppState>, PathBuf) {
     let path = dir.join("profiles.json");
-    let profiles = (|| -> Option<HashMap<String, AppState>> {
-        let data = fs::read_to_string(&path).ok()?;
-        serde_json::from_str(&data).ok()
-    })().unwrap_or_default();
+    let profiles = read_json(&path).unwrap_or_default();
     (profiles, path)
 }
 
-pub fn save_profiles(path: &PathBuf, profiles: &HashMap<String, AppState>) {
-    match serde_json::to_string_pretty(profiles) {
-        Ok(json) => { let _ = fs::write(path, json); }
-        Err(e)   => warn!("Failed to serialize profiles: {e}"),
-    }
+pub fn save_profiles(path: &PathBuf, profiles: &HashMap<String, AppState>) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(profiles).map_err(|e| e.to_string())?;
+    write_atomic(path, &json).map_err(|e| format!("Failed to write {}: {e}", path.display()))
 }
 
 // ── Managed state for Tauri ───────────────────────────────────────────────────
@@ -235,6 +244,7 @@ pub struct ManagedState {
     pub app_state:    Arc<TokioMutex<AppState>>,
     pub profiles:     Arc<TokioMutex<HashMap<String, AppState>>>,
     pub queue:        Arc<TokioMutex<()>>,
+    pub battery_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     pub state_file:   PathBuf,
     pub profiles_file: PathBuf,
 }
@@ -251,6 +261,7 @@ impl ManagedState {
             app_state:     Arc::new(TokioMutex::new(state)),
             profiles:      Arc::new(TokioMutex::new(profiles)),
             queue:         Arc::new(TokioMutex::new(())),
+            battery_task:  Mutex::new(None),
             state_file:    state_path,
             profiles_file: profiles_path,
         }

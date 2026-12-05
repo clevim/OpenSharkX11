@@ -59,7 +59,9 @@ impl AttackSharkBle {
 
         tokio::spawn(async move {
             let Ok(conn2) = Connection::system().await else { return };
-            let mut stream = zbus::MessageStream::from(&conn2);
+            // Sem match rule o daemon D-Bus não entrega PropertiesChanged a esta conexão.
+            let Ok(rule) = fee4_rule(&fee4_path_clone) else { return };
+            let Ok(mut stream) = zbus::MessageStream::for_match_rule(rule, &conn2, None).await else { return };
             loop {
                 tokio::select! {
                     _ = &mut rx => break,
@@ -229,6 +231,16 @@ impl AttackSharkBle {
             }
         }
     }
+}
+
+fn fee4_rule(path: &str) -> zbus::Result<zbus::MatchRule<'_>> {
+    Ok(zbus::MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .sender(BLUEZ)?
+        .interface("org.freedesktop.DBus.Properties")?
+        .member("PropertiesChanged")?
+        .path(path)?
+        .build())
 }
 
 // ── zvariant value helpers ────────────────────────────────────────────────────

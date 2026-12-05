@@ -104,7 +104,7 @@ async fn apply_all(driver: &DriverVariant, s: &AppState, battery: i32) -> Result
                     repeat:        cm.repeat,
                     events:        cm.events.clone(),
                 };
-                d.set_custom_macro(&cfg)?;
+                d.set_custom_macro(&cfg, &macros_cfg)?;
             }
         }
         DriverVariant::Ble(d) => {
@@ -237,7 +237,7 @@ fn start_battery_poll(managed: &ManagedState, app: AppHandle) {
     let conn_mode= Arc::clone(&managed.conn_mode);
     use std::sync::Arc;
 
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(5 * 60));
         interval.tick().await; // skip first immediate tick
         loop {
@@ -262,6 +262,10 @@ fn start_battery_poll(managed: &ManagedState, app: AppHandle) {
             }
         }
     });
+    // Reconectar não pode acumular loops antigos.
+    if let Some(old) = managed.battery_task.lock().unwrap().replace(task) {
+        old.abort();
+    }
 }
 
 #[tauri::command]
@@ -313,7 +317,7 @@ pub async fn apply_config(
     let driver = guard.as_ref().ok_or("Mouse não conectado")?;
 
     let mut state = managed.app_state.lock().await;
-    merge_patch(&mut state, &patch);
+    merge_patch(&mut state, &patch)?;
 
     info!(
         "[apply] lighting mode={:#04x} led_speed={} global_color={:?} | buttons={:?}",
@@ -371,17 +375,21 @@ pub async fn profiles_list(managed: State<'_, ManagedState>) -> Result<Vec<Strin
 #[tauri::command]
 pub async fn profiles_save(
     name: String,
-    cfg:  Option<AppState>,
+    cfg:  Option<serde_json::Value>,
     managed: State<'_, ManagedState>,
 ) -> Result<Vec<String>, String> {
     let n = validate_name(&name)?;
-    let to_save = match cfg {
-        Some(c) => c,
-        None    => managed.app_state.lock().await.clone(),
-    };
+    // A UI envia um patch parcial (sem power/customMacro): mescla sobre o estado atual.
+    let mut to_save = managed.app_state.lock().await.clone();
+    if let Some(patch) = cfg {
+        merge_patch(&mut to_save, &patch)?;
+    }
     let mut profiles = managed.profiles.lock().await;
-    profiles.insert(n, to_save);
-    save_profiles(&managed.profiles_file, &profiles);
+    // só atualiza a memória se o disco aceitar
+    let mut next = profiles.clone();
+    next.insert(n, to_save);
+    save_profiles(&managed.profiles_file, &next)?;
+    *profiles = next;
     Ok(profiles.keys().cloned().collect())
 }
 
@@ -401,8 +409,10 @@ pub async fn profiles_delete(
 ) -> Result<Vec<String>, String> {
     let n = validate_name(&name)?;
     let mut profiles = managed.profiles.lock().await;
-    profiles.remove(&n);
-    save_profiles(&managed.profiles_file, &profiles);
+    let mut next = profiles.clone();
+    next.remove(&n);
+    save_profiles(&managed.profiles_file, &next)?;
+    *profiles = next;
     Ok(profiles.keys().cloned().collect())
 }
 
@@ -410,6 +420,25 @@ pub async fn profiles_delete(
 mod tests {
     use super::*;
     use crate::protocols::{ConnectionMode, dpi::build_dpi};
+
+    #[test]
+    fn partial_ui_patch_merges_into_a_full_profile() {
+        let mut s = AppState::default();
+        merge_patch(&mut s, &serde_json::json!({ "pollingRate": 500, "performance": { "keyResponse": 10 } })).unwrap();
+        assert!(merge_patch(&mut s, &serde_json::json!({ "pollingRate": "x" })).is_err());
+        assert_eq!((s.polling_rate, s.performance.key_response), (500, 10));
+        assert_eq!(s.buttons.len(), 8);
+    }
+
+    #[test]
+    fn custom_macro_keeps_other_remaps() {
+        use crate::protocols::{custom_macro::build_custom_macro, macros::{build_macros, MacroEntry}};
+        let mut base = MacrosConfig::default();
+        base.buttons[0] = MacroEntry::from_template("shortcut-copy");
+        let [pkt1, ..] = build_custom_macro(&CustomMacroConfig::default(), &base);
+        base.buttons[4] = MacroEntry::from_template("custom-macro-extra-button_5");
+        assert_eq!(pkt1, build_macros(&base));
+    }
 
     #[test]
     fn active_stage_is_one_based_on_the_wire() {
@@ -423,18 +452,16 @@ mod tests {
 
 // ── JSON patch helper ─────────────────────────────────────────────────────────
 
-fn merge_patch(state: &mut AppState, patch: &serde_json::Value) {
+fn merge_patch(state: &mut AppState, patch: &serde_json::Value) -> Result<(), String> {
     // Serialize current state, merge patch fields, deserialize back.
     // Simple field-level merge — not a full RFC 7396 patch.
-    let Ok(mut current) = serde_json::to_value(&*state) else { return };
+    let mut current = serde_json::to_value(&*state).map_err(|e| e.to_string())?;
     if let (Some(obj), Some(patch_obj)) = (current.as_object_mut(), patch.as_object()) {
         for (k, v) in patch_obj {
             obj.insert(k.clone(), v.clone());
         }
     }
-    if let Ok(merged) = serde_json::from_value(current) {
-        *state = merged;
-    }
+    *state = serde_json::from_value(current).map_err(|e| format!("Invalid config: {e}"))?;
     // Validate polling rate
     let valid = [125u32, 250, 500, 1000];
     if !valid.contains(&state.polling_rate) { state.polling_rate = 1000; }
@@ -447,5 +474,8 @@ fn merge_patch(state: &mut AppState, patch: &serde_json::Value) {
     // Hard-coded power values (only confirmed functional)
     state.power.sleep_time      = 0.5;
     state.power.deep_sleep_time = 10;
+    // índice de um array de 8 botões: fora disso build_custom_macro daria panic
+    state.custom_macro.target_button = state.custom_macro.target_button.min(7);
+    Ok(())
 }
 
